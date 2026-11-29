@@ -1,0 +1,461 @@
+const SAMPLES = [
+  {
+    label: "Fever visit",
+    text: "Fever teen din se, viral lag raha hai. Paracetamol 650 TDS after food five days. Pantop 40 OD before breakfast.",
+  },
+  {
+    label: "BP visit",
+    text: "Patient Ramesh, umar 58. BP high hai, hypertension. Amlodipine 5 mg, neeli goli, subah ek, khane ke baad. Telmisartan 40 mg, safed goli, raat ko ek, sone se pehle. 30 din.",
+  },
+  {
+    label: "Noisy, dose missed",
+    text: "Fever teen din se. Paracetamol khane ke baad. Pantop 40.",
+  },
+  {
+    label: "Unclear name",
+    text: "Fever hai. Pento 40 once daily before food five days.",
+  },
+];
+
+const QUESTIONS = [
+  "Ye neeli goli khane se pehle leni hai ya baad mein?",
+  "Safed goli kab?",
+  "Kya yeh sugar ki dawai hai?",
+  "Saans nahi aa rahi",
+];
+
+const Speech = window.SpeechRecognition || window.webkitSpeechRecognition;
+
+let state = null;
+let tab = "doctor";
+let recording = false;
+let recognition = null;
+let heard = "";
+let interim = "";
+let answer = null;
+let notice = "";
+let meterFrame = 0;
+let micStream = null;
+
+const app = document.querySelector("#app");
+
+function el(tag, attrs = {}, children = []) {
+  const node = document.createElement(tag);
+  for (const [key, value] of Object.entries(attrs)) {
+    if (key === "class") node.className = value;
+    else if (key.startsWith("on") && typeof value === "function") node.addEventListener(key.slice(2).toLowerCase(), value);
+    else if (value != null && value !== false) node.setAttribute(key, value);
+  }
+  for (const child of children.flat()) {
+    if (child == null || child === false) continue;
+    node.append(child.nodeType ? child : document.createTextNode(String(child)));
+  }
+  return node;
+}
+
+async function post(path, body) {
+  const response = await fetch(path, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body || {}),
+  });
+  const data = await response.json();
+  if (data.visit) state = data;
+  return data;
+}
+
+function speak(text, lang) {
+  if (!text || !window.speechSynthesis) return;
+  window.speechSynthesis.cancel();
+  const utterance = new SpeechSynthesisUtterance(text);
+  utterance.lang = lang;
+  utterance.rate = 0.96;
+  window.speechSynthesis.speak(utterance);
+}
+
+function speechLang() {
+  return { hi: "hi-IN", en: "en-IN", mr: "mr-IN", ta: "ta-IN" }[state?.visit?.language] || "hi-IN";
+}
+
+function paintHeard() {
+  const node = document.querySelector("#heard");
+  if (!node) return;
+  const text = `${heard} ${interim}`.trim();
+  node.textContent = text || (recording ? "Sun rahe hain…" : "Jo bolega woh yahan dikhega.");
+}
+
+async function startMeter() {
+  if (!navigator.mediaDevices?.getUserMedia) return;
+  try {
+    micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    const context = new AudioContext();
+    const source = context.createMediaStreamSource(micStream);
+    const analyser = context.createAnalyser();
+    analyser.fftSize = 256;
+    source.connect(analyser);
+    const data = new Uint8Array(analyser.fftSize);
+    const tick = () => {
+      analyser.getByteTimeDomainData(data);
+      let sum = 0;
+      for (const value of data) {
+        const centered = (value - 128) / 128;
+        sum += centered * centered;
+      }
+      const level = Math.min(100, Math.round(Math.sqrt(sum / data.length) * 280));
+      const bar = document.querySelector("#meter > span");
+      if (bar) bar.style.width = `${level}%`;
+      meterFrame = requestAnimationFrame(tick);
+    };
+    tick();
+  } catch {
+    notice = "Mic blocked. Use a sample line, or allow the microphone.";
+    render();
+  }
+}
+
+function stopMeter() {
+  cancelAnimationFrame(meterFrame);
+  micStream?.getTracks().forEach((track) => track.stop());
+  micStream = null;
+  const bar = document.querySelector("#meter > span");
+  if (bar) bar.style.width = "0";
+}
+
+async function finishUtterance(text) {
+  const trimmed = text.trim();
+  if (!trimmed) {
+    notice = "Awaaz saaf nahi aayi, dobara boliye.";
+    render();
+    return;
+  }
+  heard = trimmed;
+  const correcting = state.status === "draft" && state.prescription?.medicines?.length;
+  const data = await post(correcting ? "/api/correct" : "/api/parse", correcting ? { utterance: trimmed } : { transcript: trimmed });
+  notice = data.prompt || data.error || "";
+  if (data.action === "approve" || data.status === "sent") answer = null;
+  if (data.readback) speak(data.readback, "en-IN");
+  render();
+}
+
+function startRecording() {
+  if (!Speech) {
+    notice = "This browser has no speech engine. Use a sample line, or open Chrome.";
+    render();
+    return;
+  }
+  heard = "";
+  interim = "";
+  notice = "";
+  recording = true;
+  recognition = new Speech();
+  recognition.lang = speechLang();
+  recognition.continuous = true;
+  recognition.interimResults = true;
+  recognition.onresult = (event) => {
+    let finalText = "";
+    interim = "";
+    for (const result of event.results) {
+      if (result.isFinal) finalText += `${result[0].transcript} `;
+      else interim += result[0].transcript;
+    }
+    if (finalText) heard = `${heard} ${finalText}`.trim();
+    paintHeard();
+  };
+  recognition.onerror = () => {
+    notice = "Awaaz saaf nahi aayi, dobara boliye.";
+  };
+  recognition.onend = () => {
+    if (!recording) return;
+    try { recognition.start(); } catch { recording = false; }
+  };
+  render();
+  startMeter();
+  try { recognition.start(); } catch {
+    recording = false;
+    notice = "Speech did not start. Use a sample line.";
+    render();
+  }
+}
+
+function toggleRecord() {
+  if (recording) {
+    recording = false;
+    const text = `${heard} ${interim}`.trim();
+    recognition?.stop();
+    stopMeter();
+    if (tab === "patient") ask(text);
+    else finishUtterance(text);
+    return;
+  }
+  if (tab === "doctor" && state.status === "sent") {
+    notice = "This visit is already sent. Tap New visit to dictate another.";
+    render();
+    return;
+  }
+  startRecording();
+}
+
+function keyChips() {
+  const keys = state.keys || {};
+  const chips = [
+    ["LLM", keys.llm],
+    ["WhatsApp", keys.whatsapp],
+    ["Sarvam", keys.sarvam],
+  ].map(([name, on]) => el("span", { class: on ? "key on" : "key" }, [on ? `${name} key is set` : `${name} key not set`]));
+  chips.push(el("span", { class: Speech ? "key on" : "key" }, [Speech ? "Browser speech" : "No browser speech"]));
+  return el("div", { class: "keys" }, chips);
+}
+
+function visitFields() {
+  const visit = state.visit;
+  const input = (name, label, value) => {
+    const field = el("input", { value, "aria-label": label });
+    field.addEventListener("change", async () => {
+      await post("/api/visit", { ...state.visit, [name]: field.value });
+    });
+    return el("label", {}, [label, field]);
+  };
+  const select = el("select", { "aria-label": "Language" }, [
+    el("option", { value: "hi" }, ["Hindi"]),
+    el("option", { value: "en" }, ["English"]),
+    el("option", { value: "mr" }, ["Marathi"]),
+    el("option", { value: "ta" }, ["Tamil"]),
+  ]);
+  select.value = visit.language;
+  select.addEventListener("change", async () => {
+    await post("/api/visit", { ...state.visit, language: select.value });
+    render();
+  });
+  return el("div", { class: "visit" }, [
+    input("patientName", "Patient", visit.patientName),
+    input("phone", "WhatsApp", visit.phone),
+    el("label", {}, ["Language", select]),
+  ]);
+}
+
+function medicineCard(medicine) {
+  const missing = [];
+  if (!medicine.ambiguous && !medicine.strength) missing.push("Dose not heard");
+  if (!medicine.ambiguous && !medicine.frequency && !medicine.time) missing.push("Timing not heard");
+  if (!medicine.ambiguous && !medicine.duration && medicine.frequency?.code !== "sos") missing.push("Duration not heard");
+  const warn = medicine.ambiguous || missing.length;
+  const taps = [];
+  if (!medicine.ambiguous && !medicine.frequency && !medicine.time) {
+    for (const code of ["od", "bd", "tds"]) {
+      taps.push(el("button", {
+        class: "chip",
+        type: "button",
+        onclick: () => patch(medicine.key, { frequency: code }),
+      }, [code.toUpperCase()]));
+    }
+  }
+  if (!medicine.ambiguous && !medicine.food) {
+    taps.push(el("button", { class: "chip", type: "button", onclick: () => patch(medicine.key, { food: "after" }) }, ["After food"]));
+    taps.push(el("button", { class: "chip", type: "button", onclick: () => patch(medicine.key, { food: "before" }) }, ["Before food"]));
+  }
+  if (!medicine.ambiguous && !medicine.duration && medicine.frequency?.code !== "sos") {
+    for (const days of [5, 10, 30]) {
+      taps.push(el("button", { class: "chip", type: "button", onclick: () => patch(medicine.key, { days }) }, [`${days} din`]));
+    }
+  }
+  const choices = (medicine.options || []).map((option) => el("button", {
+    class: "chip",
+    type: "button",
+    onclick: () => choose(medicine.key, option.id),
+  }, [option.name]));
+  const bits = [
+    medicine.strength?.text,
+    medicine.frequency?.en,
+    medicine.food?.en || medicine.time?.en,
+    medicine.duration?.en,
+  ].filter(Boolean);
+  return el("article", { class: warn ? "card warn" : "card" }, [
+    el("div", { class: "card-head" }, [
+      medicine.color ? el("span", { class: `swatch ${medicine.color.code}` }) : null,
+      el("h3", {}, [medicine.ambiguous ? `“${medicine.spoken}” — ${medicine.options.map((option) => option.name).join(" or ")}?` : medicine.name]),
+    ]),
+    bits.length ? el("p", {}, [bits.join(" · ")]) : null,
+    medicine.color ? el("p", {}, [`${medicine.color.hi} goli`]) : null,
+    ...missing.map((item) => el("span", { class: "missing" }, [item])),
+    choices.length ? el("div", { class: "choice" }, choices) : null,
+    taps.length ? el("div", { class: "tap-row" }, taps) : null,
+  ]);
+}
+
+async function patch(key, body) {
+  const data = await post("/api/patch", { key, ...body });
+  notice = data.prompt || "";
+  if (data.readback) speak(data.readback, "en-IN");
+  render();
+}
+
+async function choose(key, medicineId) {
+  const data = await post("/api/choose", { key, medicineId });
+  notice = data.prompt || "";
+  if (data.readback) speak(data.readback, "en-IN");
+  render();
+}
+
+function doctorPanel() {
+  const sent = state.status === "sent";
+  const draft = state.prescription;
+  const blocked = state.blockers || [];
+  const last = state.messages.at(-1);
+  return el("section", {}, [
+    visitFields(),
+    el("div", { class: "record-wrap" }, [
+      el("button", {
+        class: recording ? "record live" : "record",
+        type: "button",
+        "aria-pressed": recording ? "true" : "false",
+        onclick: toggleRecord,
+      }, [recording ? "Ruko" : "Boliye"]),
+      el("p", { class: "hint" }, [recording ? "Tap again when the sentence ends." : "Tap and speak the diagnosis and medicines."]),
+    ]),
+    el("div", { class: "meter", id: "meter" }, [el("span")]),
+    el("p", { class: "heard", id: "heard" }, []),
+    el("div", { class: "samples" }, SAMPLES.map((sample) => el("button", {
+      class: "sample",
+      type: "button",
+      onclick: async () => {
+        recording = false;
+        recognition?.stop();
+        stopMeter();
+        heard = sample.text;
+        interim = "";
+        const data = await post("/api/parse", { transcript: sample.text });
+        notice = data.prompt || "";
+        if (data.readback) speak(data.readback, "en-IN");
+        render();
+      },
+    }, [sample.label]))),
+    notice ? el("p", { class: "prompt" }, [notice]) : null,
+    state.visit.language === "mr" || state.visit.language === "ta"
+      ? el("p", { class: "fine" }, ["Sarvam key not set. This browser will listen. Answers stay in Hindi."])
+      : null,
+    draft?.readback || state.readback ? el("div", { class: "readback" }, [state.readback]) : null,
+    ...(draft?.medicines || []).map(medicineCard),
+    draft && !sent ? el("button", {
+      class: "approve",
+      type: "button",
+      disabled: blocked.length ? "true" : null,
+      onclick: async () => {
+        const data = await post("/api/approve");
+        notice = data.ok ? "Mock WhatsApp par chala gaya." : (data.error || "Not sent");
+        if (data.ok) {
+          const note = data.messages.at(-1)?.voiceText;
+          speak(note, "hi-IN");
+          tab = "patient";
+        }
+        render();
+      },
+    }, [blocked.length ? "Yellow fields first" : "Approve and send"]) : null,
+    sent && last ? el("div", { class: "sent" }, [
+      el("strong", {}, [state.keys.whatsapp ? "WhatsApp key is set. Kept on the mock phone." : "WhatsApp key not set. Mock inbox:"]),
+      el("p", {}, [last.voiceText]),
+    ]) : null,
+    ...(state.inbox || []).slice(0, 3).map((item) => el("div", { class: item.level === "urgent" ? "inbox urgent" : "inbox" }, [
+      item.level === "urgent" ? "Urgent from the patient: " : "Patient asked off the parchi: ",
+      item.text,
+    ])),
+  ]);
+}
+
+function patientPanel() {
+  const message = state.messages.at(-1);
+  if (!message) {
+    return el("section", {}, [
+      el("div", { class: "empty" }, [
+        el("strong", {}, ["Ramesh ki parchi"]),
+        el("p", {}, ["Doctor abhi approve nahi kiya. Wapas jaakar Boliye, phir Approve and send."]),
+      ]),
+    ]);
+  }
+  return el("section", {}, [
+    el("p", { class: "eyebrow" }, ["Patient phone"]),
+    el("h2", {}, [`${message.patientName.split(" ")[0]} ki parchi`]),
+    message.diagnosis ? el("p", { class: "hint" }, [message.diagnosis.hi || message.diagnosis.en]) : null,
+    el("div", { class: "voice" }, [
+      el("span", {}, ["Voice note"]),
+      el("button", { type: "button", onclick: () => speak(message.voiceText, "hi-IN") }, ["Sunaiye"]),
+    ]),
+    el("p", {}, [message.voiceText]),
+    ...message.medicines.map((medicine) => el("div", { class: "patient-med" }, [
+      el("span", { class: `swatch ${medicine.color?.code || "white"}` }),
+      el("div", {}, [
+        el("h3", {}, [`${medicine.color?.hi || ""} goli · ${medicine.name}`]),
+        el("p", {}, [[
+          medicine.strength?.text,
+          medicine.time?.hi || medicine.frequency?.hi,
+          medicine.food?.hi,
+          medicine.duration?.hi,
+        ].filter(Boolean).join(" · ")]),
+      ]),
+    ])),
+    el("div", { class: "record-wrap" }, [
+      el("button", {
+        class: recording ? "record live" : "record ask",
+        type: "button",
+        onclick: toggleRecord,
+      }, [recording ? "Ruko" : "Poochiye"]),
+    ]),
+    el("p", { class: "heard", id: "heard" }, []),
+    el("div", { class: "samples" }, QUESTIONS.map((question) => el("button", {
+      class: "sample",
+      type: "button",
+      onclick: () => ask(question),
+    }, [question]))),
+    answer ? el("div", { class: answer.kind === "emergency" ? "answer emergency" : "answer" }, [answer.text]) : null,
+    answer?.note ? el("p", { class: "fine" }, [answer.note]) : null,
+  ]);
+}
+
+async function ask(question) {
+  heard = question;
+  const data = await post("/api/ask", { question });
+  answer = { text: data.answer, kind: data.kind, note: data.note };
+  speak(data.answer, /[\u0900-\u097F]|goli|khane|nahi/.test(data.answer) ? "hi-IN" : "en-IN");
+  render();
+}
+
+function render() {
+  const recordingNow = recording;
+  app.replaceChildren(
+    el("div", { class: "phone-top" }, [
+      el("div", { class: "mark" }, ["WisprMD"]),
+      el("button", {
+        class: "ghost",
+        type: "button",
+        onclick: async () => {
+          recording = false;
+          recognition?.stop();
+          stopMeter();
+          window.speechSynthesis?.cancel();
+          answer = null;
+          heard = "";
+          notice = "";
+          await post("/api/reset");
+          tab = "doctor";
+          render();
+        },
+      }, ["New visit"]),
+    ]),
+    el("div", { class: "tabs", role: "tablist" }, [
+      el("button", { class: tab === "doctor" ? "tab on" : "tab", type: "button", onclick: () => { tab = "doctor"; render(); } }, ["Doctor"]),
+      el("button", { class: tab === "patient" ? "tab on" : "tab", type: "button", onclick: () => { tab = "patient"; render(); } }, ["Patient"]),
+    ]),
+    keyChips(),
+    tab === "doctor" ? doctorPanel() : patientPanel(),
+    el("p", { class: "fine" }, ["Audio is not stored. Parsing stays on this machine."]),
+  );
+  paintHeard();
+  if (recordingNow) recording = true;
+}
+
+async function boot() {
+  const response = await fetch("/api/state");
+  state = await response.json();
+  render();
+}
+
+boot();
