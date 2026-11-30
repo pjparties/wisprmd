@@ -24,18 +24,20 @@ const QUESTIONS = [
   "Saans nahi aa rahi",
 ];
 
-const Speech = window.SpeechRecognition || window.webkitSpeechRecognition;
-
 let state = null;
 let tab = "doctor";
 let recording = false;
-let recognition = null;
 let heard = "";
 let interim = "";
+let committed = "";
 let answer = null;
 let notice = "";
 let meterFrame = 0;
 let micStream = null;
+let audioContext = null;
+let pcmChunks = [];
+let captureRate = 16000;
+let busy = false;
 
 const app = document.querySelector("#app");
 
@@ -73,26 +75,97 @@ function speak(text, lang) {
   window.speechSynthesis.speak(utterance);
 }
 
-function speechLang() {
-  return { hi: "hi-IN", en: "en-IN", mr: "mr-IN", ta: "ta-IN" }[state?.visit?.language] || "hi-IN";
+function liveTranscript() {
+  return [committed, heard, interim].filter(Boolean).join(" ").replace(/\s+/g, " ").trim();
 }
 
 function paintHeard() {
   const node = document.querySelector("#heard");
   if (!node) return;
-  const text = `${heard} ${interim}`.trim();
+  const text = liveTranscript();
   node.textContent = text || (recording ? "Sun rahe hain…" : "Jo bolega woh yahan dikhega.");
 }
 
+function concatSamples(chunks) {
+  const length = chunks.reduce((total, chunk) => total + chunk.length, 0);
+  const merged = new Float32Array(length);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return merged;
+}
+
+function downsample(input, fromRate, toRate) {
+  if (!input.length || fromRate === toRate) return input;
+  const length = Math.max(1, Math.round((input.length * toRate) / fromRate));
+  const output = new Float32Array(length);
+  for (let index = 0; index < length; index += 1) {
+    const position = (index * fromRate) / toRate;
+    const left = Math.floor(position);
+    const fraction = position - left;
+    const a = input[left] || 0;
+    const b = input[Math.min(left + 1, input.length - 1)] || a;
+    output[index] = a + (b - a) * fraction;
+  }
+  return output;
+}
+
+function encodeWav(samples, sampleRate) {
+  const buffer = new ArrayBuffer(44 + samples.length * 2);
+  const view = new DataView(buffer);
+  const write = (offset, text) => {
+    for (let index = 0; index < text.length; index += 1) view.setUint8(offset + index, text.charCodeAt(index));
+  };
+  write(0, "RIFF");
+  view.setUint32(4, 36 + samples.length * 2, true);
+  write(8, "WAVE");
+  write(12, "fmt ");
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  write(36, "data");
+  view.setUint32(40, samples.length * 2, true);
+  let offset = 44;
+  for (const sample of samples) {
+    const clamped = Math.max(-1, Math.min(1, sample));
+    view.setInt16(offset, clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff, true);
+    offset += 2;
+  }
+  return buffer;
+}
+
 async function startMeter() {
-  if (!navigator.mediaDevices?.getUserMedia) return;
+  if (!navigator.mediaDevices?.getUserMedia) {
+    notice = "This browser has no microphone. Use a sample line.";
+    render();
+    return;
+  }
   try {
-    micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    const context = new AudioContext();
-    const source = context.createMediaStreamSource(micStream);
-    const analyser = context.createAnalyser();
+    pcmChunks = [];
+    micStream = await navigator.mediaDevices.getUserMedia({
+      audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true },
+    });
+    audioContext = new AudioContext();
+    captureRate = audioContext.sampleRate;
+    const source = audioContext.createMediaStreamSource(micStream);
+    const processor = audioContext.createScriptProcessor(4096, 1, 1);
+    const mute = audioContext.createGain();
+    mute.gain.value = 0;
+    const analyser = audioContext.createAnalyser();
     analyser.fftSize = 256;
     source.connect(analyser);
+    processor.onaudioprocess = (event) => {
+      pcmChunks.push(new Float32Array(event.inputBuffer.getChannelData(0)));
+    };
+    source.connect(processor);
+    processor.connect(mute);
+    mute.connect(audioContext.destination);
     const data = new Uint8Array(analyser.fftSize);
     const tick = () => {
       analyser.getByteTimeDomainData(data);
@@ -109,16 +182,33 @@ async function startMeter() {
     tick();
   } catch {
     notice = "Mic blocked. Use a sample line, or allow the microphone.";
+    recording = false;
     render();
   }
 }
 
 function stopMeter() {
   cancelAnimationFrame(meterFrame);
+  audioContext?.close();
+  audioContext = null;
   micStream?.getTracks().forEach((track) => track.stop());
   micStream = null;
   const bar = document.querySelector("#meter > span");
   if (bar) bar.style.width = "0";
+}
+
+async function transcribeSamples(samples, sampleRate) {
+  const audio = downsample(samples, sampleRate, 16000);
+  const wav = encodeWav(audio, 16000);
+  const response = await fetch("/api/transcribe", {
+    method: "POST",
+    headers: { "content-type": "audio/wav" },
+    body: wav,
+  });
+  const data = await response.json();
+  if (!response.ok) throw new Error(data.error || "Could not read the recording");
+  if (state) state.speech = data.speech;
+  return data.text || "";
 }
 
 async function finishUtterance(text) {
@@ -138,53 +228,41 @@ async function finishUtterance(text) {
 }
 
 function startRecording() {
-  if (!Speech) {
-    notice = "This browser has no speech engine. Use a sample line, or open Chrome.";
-    render();
-    return;
-  }
   heard = "";
   interim = "";
+  committed = "";
   notice = "";
   recording = true;
-  recognition = new Speech();
-  recognition.lang = speechLang();
-  recognition.continuous = true;
-  recognition.interimResults = true;
-  recognition.onresult = (event) => {
-    let finalText = "";
-    interim = "";
-    for (const result of event.results) {
-      if (result.isFinal) finalText += `${result[0].transcript} `;
-      else interim += result[0].transcript;
-    }
-    if (finalText) heard = `${heard} ${finalText}`.trim();
-    paintHeard();
-  };
-  recognition.onerror = () => {
-    notice = "Awaaz saaf nahi aayi, dobara boliye.";
-  };
-  recognition.onend = () => {
-    if (!recording) return;
-    try { recognition.start(); } catch { recording = false; }
-  };
   render();
   startMeter();
-  try { recognition.start(); } catch {
-    recording = false;
-    notice = "Speech did not start. Use a sample line.";
-    render();
-  }
 }
 
-function toggleRecord() {
+async function toggleRecord() {
+  if (busy) return;
   if (recording) {
     recording = false;
-    const text = `${heard} ${interim}`.trim();
-    recognition?.stop();
+    const samples = concatSamples(pcmChunks);
+    const rate = captureRate;
+    pcmChunks = [];
     stopMeter();
-    if (tab === "patient") ask(text);
-    else finishUtterance(text);
+    busy = true;
+    notice = state?.speech === "ready"
+      ? "Reading the recording on this machine…"
+      : "Loading the speech model, then reading the recording…";
+    render();
+    try {
+      const text = await transcribeSamples(samples, rate);
+      heard = text;
+      committed = "";
+      interim = "";
+      if (tab === "patient") await ask(text);
+      else await finishUtterance(text);
+    } catch (error) {
+      notice = error.message;
+      render();
+    } finally {
+      busy = false;
+    }
     return;
   }
   if (tab === "doctor" && state.status === "sent") {
@@ -202,7 +280,8 @@ function keyChips() {
     ["WhatsApp", keys.whatsapp],
     ["Sarvam", keys.sarvam],
   ].map(([name, on]) => el("span", { class: on ? "key on" : "key" }, [on ? `${name} key is set` : `${name} key not set`]));
-  chips.push(el("span", { class: Speech ? "key on" : "key" }, [Speech ? "Browser speech" : "No browser speech"]));
+  const speechReady = state.speech === "ready";
+  chips.push(el("span", { class: speechReady ? "key on" : "key" }, [speechReady ? "Local speech ready" : "Local speech loading"]));
   return el("div", { class: "keys" }, chips);
 }
 
@@ -274,6 +353,9 @@ function medicineCard(medicine) {
       medicine.color ? el("span", { class: `swatch ${medicine.color.code}` }) : null,
       el("h3", {}, [medicine.ambiguous ? `“${medicine.spoken}” — ${medicine.options.map((option) => option.name).join(" or ")}?` : medicine.name]),
     ]),
+    !medicine.ambiguous && medicine.spoken && medicine.spoken !== medicine.name.toLowerCase()
+      ? el("p", {}, [`Heard as ${medicine.spoken}`])
+      : null,
     bits.length ? el("p", {}, [bits.join(" · ")]) : null,
     medicine.color ? el("p", {}, [`${medicine.color.hi} goli`]) : null,
     ...missing.map((item) => el("span", { class: "missing" }, [item])),
@@ -310,7 +392,7 @@ function doctorPanel() {
         "aria-pressed": recording ? "true" : "false",
         onclick: toggleRecord,
       }, [recording ? "Ruko" : "Boliye"]),
-      el("p", { class: "hint" }, [recording ? "Tap again when the sentence ends." : "Tap and speak the diagnosis and medicines."]),
+      el("p", { class: "hint" }, [recording ? "Tap again when the sentence ends." : "Tap and speak. Safari’s speech engine is not used."]),
     ]),
     el("div", { class: "meter", id: "meter" }, [el("span")]),
     el("p", { class: "heard", id: "heard" }, []),
@@ -319,7 +401,6 @@ function doctorPanel() {
       type: "button",
       onclick: async () => {
         recording = false;
-        recognition?.stop();
         stopMeter();
         heard = sample.text;
         interim = "";
@@ -428,7 +509,6 @@ function render() {
         type: "button",
         onclick: async () => {
           recording = false;
-          recognition?.stop();
           stopMeter();
           window.speechSynthesis?.cancel();
           answer = null;

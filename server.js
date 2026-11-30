@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { applyUtterance, blockers, chooseMedicine, parseCapture, patchMedicine } from "./lib/parse.js";
 import { answerQuestion, voiceNote } from "./lib/qa.js";
 import { addInbox, approve, keys, reset, saveDraft, snapshot, updateVisit } from "./lib/store.js";
+import { speechStatus, transcribeWav, warmupSpeech } from "./lib/transcribe.js";
 
 const root = fileURLToPath(new URL(".", import.meta.url));
 const publicDir = join(root, "public");
@@ -27,7 +28,18 @@ function send(res, status, body, type = "application/json; charset=utf-8") {
 }
 
 function statePayload() {
-  return { ...snapshot(), keys: keys() };
+  return { ...snapshot(), keys: keys(), speech: speechStatus() };
+}
+
+async function readRaw(req, limit) {
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > limit) throw new Error("Recording too long");
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks);
 }
 
 async function readJson(req) {
@@ -72,6 +84,12 @@ const server = createServer(async (req, res) => {
     if (req.method === "POST" && url.pathname === "/api/visit") {
       updateVisit(await readJson(req));
       send(res, 200, statePayload());
+      return;
+    }
+    if (req.method === "POST" && url.pathname === "/api/transcribe") {
+      const audio = await readRaw(req, 8_000_000);
+      const text = await transcribeWav(audio);
+      send(res, 200, { text, speech: speechStatus() });
       return;
     }
     if (req.method === "POST" && url.pathname === "/api/parse") {
@@ -150,4 +168,5 @@ const server = createServer(async (req, res) => {
 
 server.listen(port, "0.0.0.0", () => {
   console.log(`WisprMD listening on ${port}`);
+  warmupSpeech();
 });

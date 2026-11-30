@@ -12,7 +12,7 @@ docker compose up --build
 
 Open http://localhost:3000
 
-This starts with no `.env` file. The main screen shows `LLM key not set`, `WhatsApp key not set`, and `Sarvam key not set`. Live speech uses the browser’s own engine (Chrome). Sample lines under the red button run the whole visit with no microphone and no network.
+This starts with no `.env` file. The main screen shows `LLM key not set`, `WhatsApp key not set`, and `Sarvam key not set`. Spoken audio is transcribed on this machine with Whisper, so medicine names are not left to the browser. The first recording downloads that model once. Sample lines under the red button run the whole visit with no microphone.
 
 Copy `.env.example` to `.env` only if you want the status chips to see placeholder keys. Do not commit real keys. Keyed services are not called; a set key still stays on this machine, and WhatsApp remains the mock phone.
 

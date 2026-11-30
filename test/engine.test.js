@@ -78,6 +78,25 @@ test("a garbled name asks Pantop or Pentids and does not guess", () => {
   assert.equal(chosen.prescription.medicines[0].strength.text, "40 mg");
 });
 
+test("a Safari mishear of Crocin still becomes paracetamol", () => {
+  const result = parseCapture(
+    "Patient is feeling a bit feverish I have recommended gross tablets to him",
+  );
+  assert.equal(result.ok, true);
+  assert.equal(result.prescription.diagnosis.en, "Fever, seems viral");
+  assert.equal(result.prescription.medicines.length, 1);
+  assert.equal(result.prescription.medicines[0].name, "Paracetamol");
+  assert.equal(result.prescription.medicines[0].spoken, "crocin");
+});
+
+test("common Indian brands resolve to the generic", () => {
+  const result = parseCapture(
+    "Azee 500 once daily three days. Montek LC at night. Cetzine after food five days. Glycomet 500 BD.",
+  );
+  const names = result.prescription.medicines.map((medicine) => medicine.name);
+  assert.deepEqual(names, ["Azithromycin", "Montelukast", "Levocetirizine", "Cetirizine", "Metformin"]);
+});
+
 test("silence and noise keep nothing", () => {
   assert.equal(parseCapture("").ok, false);
   assert.match(parseCapture("uh").prompt, /Awaaz saaf nahi aayi/);
