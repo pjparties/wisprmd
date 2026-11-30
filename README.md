@@ -2,7 +2,7 @@
 
 Voice-first prescription prototype for a short clinic visit. The doctor speaks. WisprMD turns that into medicine cards, reads them back, and — after an explicit approve — puts a Hindi voice note on a mock WhatsApp phone. The patient can ask, out loud, which pill is before food.
 
-No API keys are required.
+The microphone uses Sarvam Saaras. Sample visits under the red button run with no key.
 
 ## Run
 
@@ -12,9 +12,11 @@ docker compose up --build
 
 Open http://localhost:3000
 
-This starts with no `.env` file. The main screen shows `LLM key not set`, `WhatsApp key not set`, and `Sarvam key not set`. Spoken audio is transcribed on this machine with Whisper, so medicine names are not left to the browser. The first recording downloads that model once. Sample lines under the red button run the whole visit with no microphone.
+This starts with no `.env` file. The main screen shows `Sarvam speech needs a key`. Sample lines under the red button still run the whole visit with no microphone.
 
-Copy `.env.example` to `.env` only if you want the status chips to see placeholder keys. Do not commit real keys. Keyed services are not called; a set key still stays on this machine, and WhatsApp remains the mock phone.
+For live speech, copy `.env.example` to `.env` and set `SARVAM_API_KEY`. Restart, then hard-refresh. Boliye sends the recording to Sarvam Saaras (`saaras:v4`, code-mixed Hindi and English) with the medicine list as keyterms. The transcript comes back to this machine and is parsed here. When the card is complete, Sarvam Bulbul reads the diagnosis and the medicines aloud. Audio is not stored. Do not commit `.env`.
+
+WhatsApp stays the mock phone. The LLM is not called.
 
 ## Try the visit
 

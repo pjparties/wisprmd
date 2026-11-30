@@ -133,6 +133,16 @@ test("Dolo 650 once a day for three days survives a mishear", () => {
   assert.equal(card.duration.days, 3);
 });
 
+test("Sarvam spelling six hundred fifty still sets the dose", () => {
+  const result = parseCapture("Dolo six hundred fifty, three days, once a day.");
+  const card = result.prescription.medicines[0];
+  assert.equal(card.name, "Paracetamol");
+  assert.equal(card.strength.text, "650 mg");
+  assert.equal(card.frequency.code, "od");
+  assert.equal(card.duration.days, 3);
+  assert.deepEqual(result.blockers, []);
+});
+
 test("a chopped paracetamol name still counts", () => {
   const result = parseCapture("Pation was fever, we had to eat tamol in 3 days.");
   assert.equal(result.ok, true);

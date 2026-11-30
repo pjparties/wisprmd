@@ -1,11 +1,13 @@
+import "./lib/env.js";
 import { createServer } from "node:http";
 import { readFile } from "node:fs/promises";
 import { extname, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
 import { applyUtterance, blockers, chooseMedicine, parseCapture, patchMedicine } from "./lib/parse.js";
 import { answerQuestion, voiceNote } from "./lib/qa.js";
+import { synthesize } from "./lib/speak.js";
 import { addInbox, approve, keys, reset, saveDraft, snapshot, updateVisit } from "./lib/store.js";
-import { speechStatus, transcribeWav, warmupSpeech } from "./lib/transcribe.js";
+import { speechStatus, transcribeWav } from "./lib/transcribe.js";
 
 const root = fileURLToPath(new URL(".", import.meta.url));
 const publicDir = join(root, "public");
@@ -29,6 +31,16 @@ function send(res, status, body, type = "application/json; charset=utf-8") {
 
 function statePayload() {
   return { ...snapshot(), keys: keys(), speech: speechStatus() };
+}
+
+function withNarration(extra) {
+  const current = snapshot();
+  const ready = !current.blockers?.length && current.prescription?.medicines?.length;
+  return {
+    ...statePayload(),
+    ...extra,
+    narration: ready ? voiceNote(current.visit, current.prescription) : "",
+  };
 }
 
 async function readRaw(req, limit) {
@@ -86,6 +98,12 @@ const server = createServer(async (req, res) => {
       send(res, 200, statePayload());
       return;
     }
+    if (req.method === "POST" && url.pathname === "/api/speak") {
+      const body = await readJson(req);
+      const audio = await synthesize(body.text || "", body.language || "hi");
+      send(res, 200, { audio: audio.toString("base64"), speech: speechStatus() });
+      return;
+    }
     if (req.method === "POST" && url.pathname === "/api/transcribe") {
       const audio = await readRaw(req, 8_000_000);
       const text = await transcribeWav(audio, url.searchParams.get("language") || "hi");
@@ -100,7 +118,7 @@ const server = createServer(async (req, res) => {
         return;
       }
       saveDraft(result);
-      send(res, 200, { ...statePayload(), ok: true, prompt: result.prompt });
+      send(res, 200, withNarration({ ok: true, prompt: result.prompt }));
       return;
     }
     if (req.method === "POST" && url.pathname === "/api/correct") {
@@ -114,21 +132,21 @@ const server = createServer(async (req, res) => {
         return;
       }
       if (result.prescription) saveDraft(result);
-      send(res, 200, { ...statePayload(), ok: result.ok, prompt: result.prompt });
+      send(res, 200, withNarration({ ok: result.ok, prompt: result.prompt }));
       return;
     }
     if (req.method === "POST" && url.pathname === "/api/choose") {
       const body = await readJson(req);
       const result = chooseMedicine(snapshot().prescription, body.key, body.medicineId);
       if (result.prescription) saveDraft(result);
-      send(res, 200, { ...statePayload(), ok: result.ok, prompt: result.prompt });
+      send(res, 200, withNarration({ ok: result.ok, prompt: result.prompt }));
       return;
     }
     if (req.method === "POST" && url.pathname === "/api/patch") {
       const body = await readJson(req);
       const result = patchMedicine(snapshot().prescription, body.key, body);
       if (result.prescription) saveDraft(result);
-      send(res, 200, { ...statePayload(), ok: result.ok, prompt: result.prompt });
+      send(res, 200, withNarration({ ok: result.ok, prompt: result.prompt }));
       return;
     }
     if (req.method === "POST" && url.pathname === "/api/approve") {
@@ -168,5 +186,5 @@ const server = createServer(async (req, res) => {
 
 server.listen(port, "0.0.0.0", () => {
   console.log(`WisprMD listening on ${port}`);
-  warmupSpeech();
+  console.log(speechStatus() === "ready" ? "Sarvam speech ready" : "Sarvam key not set");
 });

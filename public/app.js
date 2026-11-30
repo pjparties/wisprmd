@@ -66,13 +66,39 @@ async function post(path, body) {
   return data;
 }
 
-function speak(text, lang) {
+let voiceAudio = null;
+
+function browserSpeak(text, lang) {
   if (!text || !window.speechSynthesis) return;
   window.speechSynthesis.cancel();
   const utterance = new SpeechSynthesisUtterance(text);
   utterance.lang = lang;
   utterance.rate = 0.96;
   window.speechSynthesis.speak(utterance);
+}
+
+async function speak(text, lang) {
+  if (!text) return;
+  window.speechSynthesis?.cancel();
+  voiceAudio?.pause();
+  voiceAudio = null;
+  if (state?.speech !== "ready") {
+    browserSpeak(text, lang);
+    return;
+  }
+  try {
+    const data = await post("/api/speak", { text, language: lang || "hi" });
+    if (!data.audio) throw new Error(data.error || "no audio");
+    voiceAudio = new Audio(`data:audio/wav;base64,${data.audio}`);
+    await voiceAudio.play();
+  } catch {
+    browserSpeak(text, lang);
+  }
+}
+
+function speakResult(data) {
+  if (data.narration) speak(data.narration, "hi");
+  else if (data.readback) speak(data.readback, "en-IN");
 }
 
 function liveTranscript() {
@@ -252,7 +278,7 @@ async function finishUtterance(text) {
   const data = await post(correcting ? "/api/correct" : "/api/parse", correcting ? { utterance: trimmed } : { transcript: trimmed });
   notice = data.prompt || data.error || "";
   if (data.action === "approve" || data.status === "sent") answer = null;
-  if (data.readback) speak(data.readback, "en-IN");
+  speakResult(data);
   render();
 }
 
@@ -269,12 +295,15 @@ function startRecording() {
 
 async function toggleRecord() {
   if (busy) return;
+  if (state?.speech !== "ready") {
+    notice = "Sarvam key not set. Add SARVAM_API_KEY to .env and restart.";
+    render();
+    return;
+  }
   if (recording) {
     recording = false;
     busy = true;
-    notice = state?.speech === "ready"
-      ? "Reading the recording on this machine…"
-      : "Loading the speech model, then reading the recording…";
+    notice = "Sending the recording to Sarvam…";
     render();
     try {
       const blob = await stopRecorder();
@@ -322,7 +351,7 @@ function keyChips() {
     ["Sarvam", keys.sarvam],
   ].map(([name, on]) => el("span", { class: on ? "key on" : "key" }, [on ? `${name} key is set` : `${name} key not set`]));
   const speechReady = state.speech === "ready";
-  chips.push(el("span", { class: speechReady ? "key on" : "key" }, [speechReady ? "Local speech ready" : "Local speech loading"]));
+  chips.push(el("span", { class: speechReady ? "key on" : "key" }, [speechReady ? "Sarvam speech ready" : "Sarvam speech needs a key"]));
   return el("div", { class: "keys" }, chips);
 }
 
@@ -408,14 +437,14 @@ function medicineCard(medicine) {
 async function patch(key, body) {
   const data = await post("/api/patch", { key, ...body });
   notice = data.prompt || "";
-  if (data.readback) speak(data.readback, "en-IN");
+  speakResult(data);
   render();
 }
 
 async function choose(key, medicineId) {
   const data = await post("/api/choose", { key, medicineId });
   notice = data.prompt || "";
-  if (data.readback) speak(data.readback, "en-IN");
+  speakResult(data);
   render();
 }
 
@@ -433,7 +462,7 @@ function doctorPanel() {
         "aria-pressed": recording ? "true" : "false",
         onclick: toggleRecord,
       }, [recording ? "Ruko" : "Boliye"]),
-      el("p", { class: "hint" }, [recording ? "Tap again when the sentence ends." : "Tap and speak. Safari’s speech engine is not used."]),
+      el("p", { class: "hint" }, [recording ? "Tap again when the sentence ends." : "Tap and speak. Sarvam writes the transcript."]),
     ]),
     el("div", { class: "meter", id: "meter" }, [el("span")]),
     el("p", { class: "heard", id: "heard" }, []),
@@ -447,13 +476,17 @@ function doctorPanel() {
         interim = "";
         const data = await post("/api/parse", { transcript: sample.text });
         notice = data.prompt || "";
-        if (data.readback) speak(data.readback, "en-IN");
+        speakResult(data);
         render();
       },
     }, [sample.label]))),
     notice ? el("p", { class: "prompt" }, [notice]) : null,
     state.visit.language === "mr" || state.visit.language === "ta"
-      ? el("p", { class: "fine" }, ["Sarvam key not set. This browser will listen. Answers stay in Hindi."])
+      ? el("p", { class: "fine" }, [
+          state.keys?.sarvam
+            ? "Sarvam transcribes this language. Answers stay in Hindi."
+            : "Sarvam key not set. Answers stay in Hindi.",
+        ])
       : null,
     draft?.readback || state.readback ? el("div", { class: "readback" }, [state.readback]) : null,
     ...(draft?.medicines || []).map(medicineCard),
@@ -552,6 +585,8 @@ function render() {
           recording = false;
           stopMeter();
           window.speechSynthesis?.cancel();
+          voiceAudio?.pause();
+          voiceAudio = null;
           answer = null;
           heard = "";
           notice = "";
