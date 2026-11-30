@@ -173,7 +173,7 @@ function recorderMime() {
 
 function openAudioContext() {
   if (!audioContext || audioContext.state === "closed") audioContext = new AudioContext();
-  audioContext.resume();
+  audioContext.resume().catch(() => {});
 }
 
 async function startMeter() {
@@ -329,7 +329,7 @@ async function toggleRecord() {
       render();
     } finally {
       stopMeter();
-      audioContext?.close();
+      audioContext?.close().catch(() => {});
       audioContext = null;
       busy = false;
     }
