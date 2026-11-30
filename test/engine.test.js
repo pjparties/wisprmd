@@ -97,6 +97,56 @@ test("common Indian brands resolve to the generic", () => {
   assert.deepEqual(names, ["Azithromycin", "Montelukast", "Levocetirizine", "Cetirizine", "Metformin"]);
 });
 
+test("Hindi in Devanagari is not dropped", () => {
+  const result = parseCapture("रamesh को बुखार है। क्रोसिन दिन में एक बार।");
+  assert.equal(result.ok, true);
+  assert.equal(result.prescription.diagnosis.en, "Fever, seems viral");
+  assert.equal(result.prescription.medicines[0].name, "Paracetamol");
+});
+
+test("a Hindi Dolo line written as English sounds still parses", () => {
+  const result = parseCapture("Doho 650, THIHIN DIN, THIN MEE EGWAR");
+  assert.equal(result.ok, true);
+  const card = result.prescription.medicines[0];
+  assert.equal(card.name, "Paracetamol");
+  assert.equal(card.spoken, "dolo");
+  assert.equal(card.strength.text, "650 mg");
+  assert.equal(card.frequency.code, "od");
+  assert.equal(card.duration.days, 3);
+  assert.deepEqual(result.blockers, []);
+});
+
+test("ordinary words are not turned into medicines", () => {
+  const result = parseCapture("patient has a fever for three days");
+  assert.equal(result.ok, false);
+  assert.match(result.prompt, /Dawai ka naam nahi suna/);
+});
+
+test("Dolo 650 once a day for three days survives a mishear", () => {
+  const result = parseCapture("Dole was 650, 3 days 1 every day.");
+  assert.equal(result.ok, true);
+  const card = result.prescription.medicines[0];
+  assert.equal(card.name, "Paracetamol");
+  assert.equal(card.spoken, "dolo");
+  assert.equal(card.strength.text, "650 mg");
+  assert.equal(card.frequency.code, "od");
+  assert.equal(card.duration.days, 3);
+});
+
+test("a chopped paracetamol name still counts", () => {
+  const result = parseCapture("Pation was fever, we had to eat tamol in 3 days.");
+  assert.equal(result.ok, true);
+  assert.equal(result.prescription.diagnosis.en, "Fever, seems viral");
+  assert.equal(result.prescription.medicines[0].name, "Paracetamol");
+  assert.equal(result.prescription.medicines[0].duration.days, 3);
+});
+
+test("a single spoken medicine name is enough", () => {
+  const result = parseCapture("Crocin");
+  assert.equal(result.ok, true);
+  assert.equal(result.prescription.medicines[0].name, "Paracetamol");
+});
+
 test("silence and noise keep nothing", () => {
   assert.equal(parseCapture("").ok, false);
   assert.match(parseCapture("uh").prompt, /Awaaz saaf nahi aayi/);

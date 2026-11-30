@@ -35,8 +35,8 @@ let notice = "";
 let meterFrame = 0;
 let micStream = null;
 let audioContext = null;
-let pcmChunks = [];
-let captureRate = 16000;
+let mediaRecorder = null;
+let recordChunks = [];
 let busy = false;
 
 const app = document.querySelector("#app");
@@ -140,32 +140,39 @@ function encodeWav(samples, sampleRate) {
   return buffer;
 }
 
+function recorderMime() {
+  const types = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4"];
+  return types.find((type) => window.MediaRecorder?.isTypeSupported(type)) || "";
+}
+
+function openAudioContext() {
+  if (!audioContext || audioContext.state === "closed") audioContext = new AudioContext();
+  audioContext.resume();
+}
+
 async function startMeter() {
-  if (!navigator.mediaDevices?.getUserMedia) {
+  if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) {
     notice = "This browser has no microphone. Use a sample line.";
+    recording = false;
     render();
     return;
   }
   try {
-    pcmChunks = [];
+    openAudioContext();
+    recordChunks = [];
     micStream = await navigator.mediaDevices.getUserMedia({
       audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true },
     });
-    audioContext = new AudioContext();
-    captureRate = audioContext.sampleRate;
+    const mime = recorderMime();
+    mediaRecorder = new MediaRecorder(micStream, mime ? { mimeType: mime } : undefined);
+    mediaRecorder.ondataavailable = (event) => {
+      if (event.data.size) recordChunks.push(event.data);
+    };
+    mediaRecorder.start();
     const source = audioContext.createMediaStreamSource(micStream);
-    const processor = audioContext.createScriptProcessor(4096, 1, 1);
-    const mute = audioContext.createGain();
-    mute.gain.value = 0;
     const analyser = audioContext.createAnalyser();
     analyser.fftSize = 256;
     source.connect(analyser);
-    processor.onaudioprocess = (event) => {
-      pcmChunks.push(new Float32Array(event.inputBuffer.getChannelData(0)));
-    };
-    source.connect(processor);
-    processor.connect(mute);
-    mute.connect(audioContext.destination);
     const data = new Uint8Array(analyser.fftSize);
     const tick = () => {
       analyser.getByteTimeDomainData(data);
@@ -187,12 +194,33 @@ async function startMeter() {
   }
 }
 
+function stopRecorder() {
+  return new Promise((resolve) => {
+    if (!mediaRecorder || mediaRecorder.state === "inactive") {
+      resolve(new Blob(recordChunks));
+      return;
+    }
+    mediaRecorder.addEventListener("stop", () => resolve(new Blob(recordChunks, { type: mediaRecorder.mimeType })), { once: true });
+    mediaRecorder.stop();
+  });
+}
+
+async function blobToSamples(blob) {
+  const bytes = await blob.arrayBuffer();
+  const decoded = await audioContext.decodeAudioData(bytes.slice(0));
+  const mono = new Float32Array(decoded.length);
+  for (let channel = 0; channel < decoded.numberOfChannels; channel += 1) {
+    const data = decoded.getChannelData(channel);
+    for (let index = 0; index < decoded.length; index += 1) mono[index] += data[index] / decoded.numberOfChannels;
+  }
+  return { samples: mono, rate: decoded.sampleRate };
+}
+
 function stopMeter() {
   cancelAnimationFrame(meterFrame);
-  audioContext?.close();
-  audioContext = null;
   micStream?.getTracks().forEach((track) => track.stop());
   micStream = null;
+  mediaRecorder = null;
   const bar = document.querySelector("#meter > span");
   if (bar) bar.style.width = "0";
 }
@@ -200,7 +228,8 @@ function stopMeter() {
 async function transcribeSamples(samples, sampleRate) {
   const audio = downsample(samples, sampleRate, 16000);
   const wav = encodeWav(audio, 16000);
-  const response = await fetch("/api/transcribe", {
+  const language = state?.visit?.language || "hi";
+  const response = await fetch(`/api/transcribe?language=${language}`, {
     method: "POST",
     headers: { "content-type": "audio/wav" },
     body: wav,
@@ -233,6 +262,7 @@ function startRecording() {
   committed = "";
   notice = "";
   recording = true;
+  openAudioContext();
   render();
   startMeter();
 }
@@ -241,26 +271,37 @@ async function toggleRecord() {
   if (busy) return;
   if (recording) {
     recording = false;
-    const samples = concatSamples(pcmChunks);
-    const rate = captureRate;
-    pcmChunks = [];
-    stopMeter();
     busy = true;
     notice = state?.speech === "ready"
       ? "Reading the recording on this machine…"
       : "Loading the speech model, then reading the recording…";
     render();
     try {
+      const blob = await stopRecorder();
+      if (!blob.size) {
+        notice = "Microphone was not ready. Tap Boliye, wait for the bar to move, then speak.";
+        render();
+        return;
+      }
+      const { samples, rate } = await blobToSamples(blob);
       const text = await transcribeSamples(samples, rate);
       heard = text;
       committed = "";
       interim = "";
+      if (!text) {
+        notice = "No words recognized. Speak the medicine name, then tap Ruko.";
+        render();
+        return;
+      }
       if (tab === "patient") await ask(text);
       else await finishUtterance(text);
     } catch (error) {
       notice = error.message;
       render();
     } finally {
+      stopMeter();
+      audioContext?.close();
+      audioContext = null;
       busy = false;
     }
     return;

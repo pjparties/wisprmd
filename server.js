@@ -88,7 +88,7 @@ const server = createServer(async (req, res) => {
     }
     if (req.method === "POST" && url.pathname === "/api/transcribe") {
       const audio = await readRaw(req, 8_000_000);
-      const text = await transcribeWav(audio);
+      const text = await transcribeWav(audio, url.searchParams.get("language") || "hi");
       send(res, 200, { text, speech: speechStatus() });
       return;
     }
